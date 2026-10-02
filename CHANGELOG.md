@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2 - 2026-10-02
+
+- Ignore sender capitalization in duplicate keys while preserving displayed names and case-sensitive message bodies.
+- Normalize `(A)` and `(U)` sender prefixes and Unicode directional formatting before identifier matching and duplicate detection.
+- Recognize two-part channel suffixes, using the first channel for routing and removing the full suffix from sender matching.
+- Add isolated regression tests for sender normalization, cross-app duplicates, routing, and exclusions.
+- Add an equibop forwarding rule to the example dunst configuration and document first-arrival priority behavior and retained original history entries.
+
 ## v0.1.1 - 2026-09-15
 
 - Fixed unmatched gomuks direct messages being suppressed before duplicate detection; they now use `visible-chat`.

@@ -77,6 +77,8 @@ The lookup order is:
 
 Non-phone identifier matching is case-insensitive. Phone matching is normalized to canonical digits before comparison.
 
+Sender summaries are cleaned of Unicode directional formatting and leading `(A)` or `(U)` markers before matching. Trailing channel suffixes such as ` (#channel-a)` or ` (#channel-a, channel-a)` are removed from the sender identity; routing uses the first `#channel` in the suffix. These presentation variants therefore share a duplicate key when the normalized sender and message body are the same.
+
 ## Config Format
 
 `configstore` uses colon-separated fields:
@@ -148,10 +150,12 @@ After exclusion and routing checks, the first eligible notification passes throu
 
 The duplicate key is built from:
 
-- normalized sender display identity
+- normalized sender display identity, lowercased for duplicate detection only
 - notification body
 
 This is deliberate so that multiple clients carrying the same underlying message can collapse into one notification even if their raw sender formatting differs.
+
+Sender capitalization does not affect duplicate detection; displayed names retain their spelling. Message bodies remain case-sensitive, and channel-list matching remains case-sensitive.
 
 For example, a gomuks direct message from `Example Sender` with body `Hello there` is displayed as `visible-chat` without needing a keyword match. If Beeper then reports the same normalized sender and body within the duplicate window, that copy is suppressed. The same applies when Beeper arrives first.
 
@@ -171,6 +175,19 @@ The repository includes [`dunstrc.example`](./dunstrc.example), but the general 
 
 The hidden rule should suppress the original notification so only the rewritten one is presented.
 
+Every source client needs its own matching forwarding rule, even when `runner.sh` already supports that app. Otherwise, that client displays its original notification without passing through duplicate detection. For example:
+
+```ini
+[equibop-todpp]
+    appname = "equibop"
+    script = /path/to/dunst_plusplus/runner.sh
+    skip_display = true
+```
+
+Use the actual script path and reload dunst with `dunstctl reload` after changing its configuration. `skip_display` hides originals; add `history_ignore = true` to source rules if originals should also be omitted from history. When diagnosing duplicates, inspect each history record's `appname`: source-app records are distinct from the re-sent `visible-chat*` records.
+
+The first eligible copy to reach duplicate detection determines the displayed priority; later copies do not upgrade it. For example, equibop uses plain `visible-chat`, so an equibop copy arriving first suppresses a later gomuks copy even if that copy would use `visible-chat-high`.
+
 ## Notes
 
 - `runner.sh` currently routes only a fixed set of chat app names through `chat_apps()`: `gomuks`, `cinny`, `beeper`, `equibop`, `profanity`, and `teams-for-linux`.
@@ -178,6 +195,12 @@ The hidden rule should suppress the original notification so only the rewritten 
 - If neither online DiceBear nor local `dicebear` is available, fallback avatar generation will fail.
 
 ## Testing
+
+Run isolated sender-normalization and duplicate-routing regression tests without sending notifications or modifying live configuration:
+
+```bash
+bash test_normalization.sh
+```
 
 Use the included test driver to emit notifications that exercise:
 
@@ -205,4 +228,5 @@ Validate shell syntax with:
 ```bash
 bash -n runner.sh
 bash -n test_notifications.sh
+bash -n test_normalization.sh
 ```

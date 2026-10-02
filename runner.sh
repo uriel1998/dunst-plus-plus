@@ -303,6 +303,22 @@ function csv_list_has_substring_ci() {
     }
 
 
+function normalize_chat_summary(){
+    local summary="${1}"
+    local marker=""
+
+    # Directional formatting is presentation, not part of a sender or channel.
+    for marker in $'\u200e' $'\u200f' $'\u202a' $'\u202b' $'\u202c' $'\u202d' $'\u202e' $'\u2066' $'\u2067' $'\u2068' $'\u2069'; do
+        summary="${summary//"${marker}"/}"
+    done
+    summary="${summary#"${summary%%[![:space:]]*}"}"
+    summary="${summary%"${summary##*[![:space:]]}"}"
+    if [[ "${summary}" =~ ^\([AU]\)[[:space:]]+(.+)$ ]]; then
+        summary="${BASH_REMATCH[1]}"
+    fi
+    printf '%s\n' "${summary}"
+}
+
 function search_for_identifier(){
      # take in identifier
     # search in ${CONFIGSTORE} (already defined)
@@ -324,6 +340,8 @@ function search_for_identifier(){
     local display_field1=""
     local default_display_field1=""
     local match_identifier=""
+
+    identifier="$(normalize_chat_summary "${identifier}")"
 
     # Strip gomuks-style room suffixes from summaries before matching.
     if [[ "${identifier}" =~ ^(.*)\ \(#.*\)$ ]]; then
@@ -541,6 +559,7 @@ function chat_apps(){
 		fi
 	fi
 	
+	n_summary="$(normalize_chat_summary "${n_summary}")"
 	n_body="$(apply_message_substitutions "${n_body}")"
 	
 	# Now that it's standardized, I can use the message body for 
@@ -583,6 +602,8 @@ function chat_apps(){
         if [[ "${n_summary}" == *" (#"*")" ]]; then
             channel="${n_summary##* (}"
             channel="${channel%)}"
+            channel="${channel%%,*}"
+            channel="${channel%"${channel##*[![:space:]]}"}"
         fi
 
 	        # channel matches ARE case-sensitive
@@ -628,7 +649,8 @@ function chat_apps(){
         # not gomuks, so the above does not apply.
         priority="visible-chat"
     fi
-	    if chat_search_for_prior "${HISTORY_TIME}" "${nl_name}${n_body}"; then
+	    # Sender case is not identity; preserve message case and display spelling.
+	    if chat_search_for_prior "${HISTORY_TIME}" "${nl_name,,}${n_body}"; then
 	        # Appending id after standarization to body, that way it's more robust duplicate detection without false hits
 	        # re-present to dunst with a different app name so it hits a different rule.
 	        #it is not a duplicate

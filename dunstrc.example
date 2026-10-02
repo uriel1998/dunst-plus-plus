@@ -34,6 +34,11 @@
     script =/path/to/dunst_plusplus/runner.sh
 	skip_display = true
 
+[equibop-todpp]
+    appname = "equibop"
+    script = /path/to/dunst_plusplus/runner.sh
+    skip_display = true
+
 [outlook-todpp]
     summary = "Outlook*"
     script =/path/to/dunst_plusplus/runner.sh
