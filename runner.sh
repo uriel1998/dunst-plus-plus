@@ -303,7 +303,7 @@ function csv_list_has_substring_ci() {
     }
 
 
-function normalize_chat_summary(){
+function normalize_comparison_text(){
     local summary="${1}"
     local marker=""
 
@@ -311,8 +311,16 @@ function normalize_chat_summary(){
     for marker in $'\u200e' $'\u200f' $'\u202a' $'\u202b' $'\u202c' $'\u202d' $'\u202e' $'\u2066' $'\u2067' $'\u2068' $'\u2069'; do
         summary="${summary//"${marker}"/}"
     done
+    summary="${summary//$'\r\n'/$'\n'}"
+    summary="${summary//$'\r'/$'\n'}"
     summary="${summary#"${summary%%[![:space:]]*}"}"
     summary="${summary%"${summary##*[![:space:]]}"}"
+    printf '%s\n' "${summary}"
+}
+
+function normalize_chat_summary(){
+    local summary=""
+    summary="$(normalize_comparison_text "${1}")"
     if [[ "${summary}" =~ ^\([AU]\)[[:space:]]+(.+)$ ]]; then
         summary="${BASH_REMATCH[1]}"
     fi
@@ -346,6 +354,10 @@ function search_for_identifier(){
     # Strip gomuks-style room suffixes from summaries before matching.
     if [[ "${identifier}" =~ ^(.*)\ \(#.*\)$ ]]; then
         identifier="${BASH_REMATCH[1]}"
+    fi
+    # Only recognized pronoun suffixes, not arbitrary parenthesized names.
+    if [[ "${identifier,,}" =~ \ \((they|they/them|she/her|he/him|she/they|he/they)\)$ ]]; then
+        identifier="${identifier% (*}"
     fi
 
     #standardize phone numbers
@@ -461,7 +473,24 @@ function search_for_identifier(){
 
 
 
-function chat_search_for_prior(){
+function is_configured_sender(){
+    local wanted="${1,,}" line name icon aliases item
+    local -a entries
+    [[ -f "${CONFIGSTORE:-}" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" && "$line" != \#* ]] || continue
+        IFS=: read -r name icon aliases <<< "$line"
+        IFS=',' read -ra entries <<< "$aliases"
+        entries+=("$name")
+        for item in "${entries[@]}"; do
+            item="$(normalize_chat_summary "$item")"
+            [[ "${item,,}" == "$wanted" ]] && return 0
+        done
+    done < "$CONFIGSTORE"
+    return 1
+}
+
+function chat_search_for_prior()(
     #take in message and time.
     #check cache file for message within TIME period of TIME
     #return 0 (good) or 1 (error) or 99 (prior found)
@@ -469,35 +498,78 @@ function chat_search_for_prior(){
     local time_diff="${1}"
     local msg_to_test="${2}"
     local teststring=""
-    local testtime=""
     local nowtime=""
+    local app_hash channel_hash lock_fd matched tempfile
+    local generic="${6:-0}"
+    local preview="${7:-}" prefix_hash="-" truncated=0
 
-    mkdir -p "$(dirname "${MESSAGE_CACHE_FILE}")"
-    touch "${MESSAGE_CACHE_FILE}"
+    mkdir -p "$(dirname "${MESSAGE_CACHE_FILE}")" || return 1
+    exec {lock_fd}>"${MESSAGE_CACHE_FILE}.lock" || return 1
+    flock -x "$lock_fd" || return 1
+    touch "${MESSAGE_CACHE_FILE}" || return 1
 
-    nowtime=$(date +%s)
-    teststring=$(printf '%s' "${msg_to_test}" | /usr/bin/shasum | awk '{print $1}')
-    testtime="$(awk -F ':' -v hash="${teststring}" '$2 == hash { ts=$1 } END { print ts }' "${MESSAGE_CACHE_FILE}")"
+    nowtime=$(date +%s) || return 1
+    teststring=$(printf '%s\0%s' "${msg_to_test}" "${3:-}" | /usr/bin/shasum | awk '{print $1}') || return 1
+    local app="${4:-}"
+    app_hash=$(printf '%s' "${app,,}" | /usr/bin/shasum | awk '{print $1}')
+    # Only the observed gomuks 350-character preview, not arbitrary ellipses.
+    if [[ "${app,,}" == gomuks && "$preview" == *' […]' && ${#preview} == 354 ]]; then
+        truncated=1
+        preview="${preview:0:350}"
+    fi
+    if [[ "$generic" == 0 ]] && { [[ "$truncated" == 1 ]] || [[ ${#preview} -gt 350 ]]; }; then
+        prefix_hash=$(printf '%s\0%s' "$msg_to_test" "${preview:0:350}" | /usr/bin/shasum | awk '{print $1}') || return 1
+    fi
+    channel_hash="-"
+    if [[ -n "${5:-}" ]]; then
+        channel_hash=$(printf '%s' "$5" | /usr/bin/shasum | awk '{print $1}')
+    fi
+    matched=$(awk -F ':' -v hash="$teststring" -v app="$app_hash" -v channel="$channel_hash" \
+        -v prefix="$prefix_hash" -v truncated="$truncated" \
+        -v generic="$generic" -v now="$nowtime" -v window="$time_diff" '
+        now >= $1 && now - $1 < window {
+            if ($2 == hash && ($4 == channel || $4 == "-" || channel == "-") &&
+                (!generic || $3 != app)) { print NR; exit }
+            if (!generic && prefix != "-" && $5 == prefix && $3 != app &&
+                $4 == channel && $6 != truncated &&
+                (truncated || $7 == "-" || $7 == hash)) { print NR; exit }
+        }
+    ' "$MESSAGE_CACHE_FILE") || return 1
 
-    if [[ -n "${testtime}" ]] && (( nowtime - testtime < time_diff )); then
+    if [[ -n "$matched" ]]; then
+        # Generic photos have no identity: pair one event per source, not a burst.
+        if [[ "$generic" == 1 ]]; then
+            tempfile=$(mktemp "${MESSAGE_CACHE_FILE}.XXXXXX") || return 1
+            awk -v matched="$matched" 'NR != matched' "$MESSAGE_CACHE_FILE" > "$tempfile" || return 1
+            mv "$tempfile" "$MESSAGE_CACHE_FILE" || return 1
+        elif [[ "$truncated" == 0 && "$prefix_hash" != "-" ]]; then
+            # Bind a truncated record to its first full counterpart.
+            tempfile=$(mktemp "${MESSAGE_CACHE_FILE}.XXXXXX") || return 1
+            awk -F ':' -v OFS=':' -v matched="$matched" -v hash="$teststring" \
+                'NR == matched && $6 == 1 { $7=hash } { print }' "$MESSAGE_CACHE_FILE" > "$tempfile" || return 1
+            mv "$tempfile" "$MESSAGE_CACHE_FILE" || return 1
+        fi
         loud "[warn] found duplicate"
         return 99
     fi
 
-    printf "%s:%s\n" "${nowtime}" "${teststring}" >> "${MESSAGE_CACHE_FILE}"
+    printf '%s:%s:%s:%s:%s:%s:-\n' "$nowtime" "$teststring" "$app_hash" "$channel_hash" "$prefix_hash" "$truncated" >> "$MESSAGE_CACHE_FILE" || return 1
     return 0
-}
+)
 
-function trim_history () {
+function trim_history () (
     local tempfile=""
+    local lock_fd nowtime
 
     mkdir -p "$(dirname "${MESSAGE_CACHE_FILE}")"
+    exec {lock_fd}>"${MESSAGE_CACHE_FILE}.lock"
+    flock -x "$lock_fd" || return 1
     touch "${MESSAGE_CACHE_FILE}"
-    tempfile=$(mktemp)
-    cp "${MESSAGE_CACHE_FILE}" "${tempfile}"
-    tail -n 300 "${tempfile}" > "${MESSAGE_CACHE_FILE}"
-    rm -f "${tempfile}"
-}
+    tempfile=$(mktemp "${MESSAGE_CACHE_FILE}.XXXXXX")
+    nowtime=$(date +%s)
+    awk -F ':' -v now="$nowtime" -v window="$HISTORY_TIME" 'now >= $1 && now - $1 < window' "$MESSAGE_CACHE_FILE" > "$tempfile"
+    mv "$tempfile" "$MESSAGE_CACHE_FILE"
+)
 
 
 function chat_apps(){
@@ -519,6 +591,8 @@ function chat_apps(){
     local keywords_med=""
     local keywords_low=""
     local keywords_exclude=""
+    local original_body comparison_body generic_photo=0 duplicate_status
+    local group_room="" group_sender="" group_body="" preview_body=""
     # this is where you could further customize treatment per app, etc for the action buttons for quick replies and all that.
 
 	# Pre-process for Profanity
@@ -560,6 +634,38 @@ function chat_apps(){
 	fi
 	
 	n_summary="$(normalize_chat_summary "${n_summary}")"
+	# Named group layouts differ: gomuks puts the room in the summary;
+	# Beeper puts the room in the summary and the sender before the body.
+	if [[ "${n_appname,,}" == gomuks && "$n_summary" =~ ^(.+)\ \(([^()]*)\)$ ]]; then
+	    group_sender="${BASH_REMATCH[1]}"
+	    group_room="${BASH_REMATCH[2]}"
+	    if [[ "$group_room" != \#* && -n "$group_room" &&
+	          ! "${group_room,,}" =~ ^(they|they/them|she/her|he/him|she/they|he/they)$ ]] &&
+	       is_configured_sender "$group_sender"; then
+	        n_summary="$group_sender"
+	    else
+	        group_room=""
+	    fi
+	elif [[ "${n_appname,,}" == beeper ]]; then
+	    group_body="$(normalize_comparison_text "$n_body")"
+	    if [[ "$group_body" =~ ^([^:$'\n']+):[[:space:]]+(.+)$ ]]; then
+	        group_sender="${BASH_REMATCH[1]}"
+	        group_body="${BASH_REMATCH[2]}"
+	        if is_configured_sender "$group_sender" && ! is_configured_sender "$n_summary"; then
+	            group_room="$n_summary"
+	            n_summary="$group_sender"
+	            n_body="$group_body"
+	        fi
+	    fi
+	fi
+	original_body="$(normalize_comparison_text "${n_body}")"
+	preview_body="$original_body"
+	if [[ "${n_summary}" == *" (#"*")" ]]; then
+	    channel="${n_summary##* (}"
+	    channel="${channel%)}"
+	    channel="${channel%%,*}"
+	    channel="${channel%"${channel##*[![:space:]]}"}"
+	fi
 	n_body="$(apply_message_substitutions "${n_body}")"
 	
 	# Now that it's standardized, I can use the message body for 
@@ -578,6 +684,19 @@ function chat_apps(){
 	# this also generates missing avatars
 	# this also converts icons to our shasum too
 	n_body="$(normalize_notification_body "${n_body}")"
+	comparison_body="$(normalize_comparison_text "${n_body}")"
+	# Keep filenames and reaction targets even when display substitutions erase them.
+	if [[ "${original_body,,}" =~ [^[:space:]]+\.(jpg|jpeg|png|gif|webp|heic) ]]; then
+	    comparison_body="$original_body"
+	fi
+	if [[ "${original_body,,}" =~ ^image\.(jpg|jpeg|png|gif|webp|heic)$ ]] ||
+	   [[ "$original_body" == 'Sent a picture' || "$original_body" == '🖼' || "$original_body" == '🖼 [Picture]' ||
+	      "$original_body" == 'Waiting for attachment image' || "$original_body" == 'Waiting for attachment image_1' ]]; then
+	    comparison_body='attachment:generic-picture'
+	    generic_photo=1
+	elif [[ "$comparison_body" == reacted\ *\ to\ * ]]; then
+	    comparison_body="reaction:${comparison_body}"
+	fi
 	
 	# Exclude list first.
 	keywords_exclude="$(dpp_get_list "keywords_exclude")"
@@ -650,13 +769,15 @@ function chat_apps(){
         priority="visible-chat"
     fi
 	    # Sender case is not identity; preserve message case and display spelling.
-	    if chat_search_for_prior "${HISTORY_TIME}" "${nl_name,,}${n_body}"; then
+	    if chat_search_for_prior "${HISTORY_TIME}" "${nl_name,,}" "$comparison_body" "$n_appname" "${group_room:-$channel}" "$generic_photo" "$preview_body"; then
 	        # Appending id after standarization to body, that way it's more robust duplicate detection without false hits
 	        # re-present to dunst with a different app name so it hits a different rule.
 	        #it is not a duplicate
 	        loud "[info] Sending as ${priority}"
 	        notify-send -a "${priority}" -i "${nl_icon}" "${nl_name} (${n_appname})" "${n_body}"
     else
+        duplicate_status=$?
+        [[ "$duplicate_status" == 99 ]] || return "$duplicate_status"
         loud "[warn] it was a duplicate" #it *is* a duplicate
     fi
 }
@@ -738,6 +859,7 @@ fi
 require_command notify-send
 require_command /usr/bin/shasum
 require_command wget
+require_command flock
 
 # $1 is the appname from dunst before dunst called this.
 case "${1,,}" in

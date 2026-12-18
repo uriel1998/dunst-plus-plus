@@ -31,6 +31,7 @@ This is useful when the original notification source does not provide stable ico
 - `notify-send`
 - `wget`
 - `shasum`
+- `flock` (usually provided by `util-linux`)
 - One of:
   - `magick`
   - `convert`
@@ -151,15 +152,27 @@ After exclusion and routing checks, the first eligible notification passes throu
 The duplicate key is built from:
 
 - normalized sender display identity, lowercased for duplicate detection only
-- notification body
+- comparison-normalized notification body, separated from the sender by a NUL byte before hashing
 
 This is deliberate so that multiple clients carrying the same underlying message can collapse into one notification even if their raw sender formatting differs.
 
 Sender capitalization does not affect duplicate detection; displayed names retain their spelling. Message bodies remain case-sensitive, and channel-list matching remains case-sensitive.
 
+Recognized trailing pronoun suffixes (`they`, `they/them`, `she/her`, `he/him`, `she/they`, `he/they`, case-insensitive) are removed before sender lookup. Other parenthesized names remain intact; use explicit configstore aliases for other variants.
+
+Body comparison removes directional formatting, normalizes CRLF/CR line endings, and trims outer whitespace without changing the displayed body. Internal whitespace, case, emoji joiners, reaction details, and telemetry values are preserved. Literal `\n` decoding remains specific to Profanity preprocessing.
+
+Two known different channels do not match. If either client omits channel information, matching falls back to sender and body. Cache checks, writes, and cleanup share a lock; cleanup retains the active time window rather than only the last 300 records.
+
+Named group chats are normalized when the sender is a known configstore name or alias: gomuks `Example Sender (Example Group)` and Beeper summary `Example Group` with body `Example Sender: message` use the same sender, room, and message. Beeper extraction is skipped when its summary is itself a configured sender. Unknown prefixes are left alone, and recognized pronoun suffixes are not treated as rooms. Named groups retain the normal `visible-chat` fallback unless a keyword sets a priority; they are not treated as `#channel` whitelist entries.
+
+For long messages, a gomuks preview of exactly 350 comparison characters followed by ` […]` can match a longer message from another app with the same sender, exact room context (including both having none), and 350-character prefix. Unmarked endings, short ellipses, and same-app prefix pairs are not matched. The cache stores prefix hashes rather than message text and binds a truncated entry to its first matching full message so another full message with the same opening is not lost. First arrival still wins: a later full copy does not replace an already displayed preview.
+
 For example, a gomuks direct message from `Example Sender` with body `Hello there` is displayed as `visible-chat` without needing a keyword match. If Beeper then reports the same normalized sender and body within the duplicate window, that copy is suppressed. The same applies when Beeper arrives first.
 
-Because body normalization and `sub:` rewrites happen before duplicate checks, `image.jpg` and `Sent a picture` can collapse into the same logical notification after rewrite.
+Display substitutions do not erase attachment filenames from comparison keys. Distinct named attachments remain separate, including filenames in reaction targets. Reactions retain their reaction and target text; configured equivalent reaction phrases can still match.
+
+Generic picture notices such as `image.jpg` and `Sent a picture` have no reliable attachment identity. They are paired one-to-one across different apps within the time window; repeated generic notices from the same app are retained. A generic notice is not matched to a specific filename. This favors preserving separate pictures, but cannot guarantee deduplication across three or more clients or identify reordered generic attachments.
 
 ## Dunst Integration
 
